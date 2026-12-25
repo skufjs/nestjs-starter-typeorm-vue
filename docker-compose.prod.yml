@@ -1,0 +1,149 @@
+# Production. На сервере (Dokploy) используется только этот файл.
+# container_name не задан: так на одном сервере уживаются несколько окружений,
+# а worker можно запустить в нескольких копиях.
+
+x-nestjs-env: &nestjs-env
+  NODE_ENV: production
+  PORT: 3000
+
+  DB_HOST: ${DB_HOST:?}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_DATABASE: ${DB_DATABASE:?}
+  DB_USERNAME: ${DB_USERNAME:?}
+  DB_PASSWORD: ${DB_PASSWORD:?}
+
+  REDIS_HOST: ${REDIS_HOST:?}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+
+services:
+  # Сайт на Vue: Nginx отдаёт готовые файлы и передаёт /api/** в NestJS.
+  # Единственный сервис, на который указывает домен
+  nestjs-web-typeorm-vue:
+    build:
+      context: ./web
+      dockerfile: docker/nginx.Dockerfile
+      target: production
+    image: nestjs-typeorm-vue-web:latest
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      # Читается при запуске: адрес API можно поменять без пересборки образа
+      API_URL: ${API_URL:-http://nestjs-app-typeorm-vue:3000}
+    networks:
+      - nestjs-typeorm-vue-network
+    depends_on:
+      nestjs-app-typeorm-vue:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Приложение NestJS
+  nestjs-app-typeorm-vue:
+    build:
+      context: ./api
+      dockerfile: docker/node.Dockerfile
+      target: production
+    image: nestjs-typeorm-vue:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      <<: *nestjs-env
+    networks:
+      - nestjs-typeorm-vue-network
+    depends_on:
+      nestjs-migrate-typeorm-vue:
+        condition: service_completed_successfully
+      nestjs-redis-typeorm-vue:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Worker — задачи из очереди и расписание
+  nestjs-worker-typeorm-vue:
+    image: nestjs-typeorm-vue:latest
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    # Должно быть больше самой долгой задачи: иначе она прервётся на середине
+    stop_grace_period: 60s
+    environment:
+      <<: *nestjs-env
+    command: [ "node", "dist/worker.js" ]
+    networks:
+      - nestjs-typeorm-vue-network
+    depends_on:
+      nestjs-app-typeorm-vue:
+        condition: service_healthy
+
+  # Миграции — выполняются один раз перед запуском новой версии и завершаются
+  nestjs-migrate-typeorm-vue:
+    image: nestjs-typeorm-vue:latest
+    pull_policy: never
+    init: true
+    restart: "no"
+    environment:
+      <<: *nestjs-env
+    command: [ "npm", "run", "migration:run" ]
+    networks:
+      - nestjs-typeorm-vue-network
+    depends_on:
+      nestjs-postgres-typeorm-vue:
+        condition: service_healthy
+
+  # База данных PostgreSQL
+  nestjs-postgres-typeorm-vue:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE}
+      POSTGRES_USER: ${DB_USERNAME}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    volumes:
+      - postgres-data-prod:/var/lib/postgresql
+    networks:
+      - nestjs-typeorm-vue-network
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Redis — очередь задач BullMQ
+  nestjs-redis-typeorm-vue:
+    image: redis:8.12.2-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redis-data-prod:/data
+    networks:
+      - nestjs-typeorm-vue-network
+    healthcheck:
+      test: [ "CMD-SHELL", "redis-cli ping | grep -q PONG" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres-data-prod:
+  redis-data-prod:
+
+networks:
+  nestjs-typeorm-vue-network:
+    driver: bridge
